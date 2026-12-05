@@ -1,9 +1,13 @@
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
+import scripts.install as install_mod
 from scripts.install import find_installation, is_typecraft_installation
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -127,6 +131,89 @@ class DirectScriptExecutionTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, f"Stderr: {result.stderr}")
             self.assertIn("usage:", result.stdout.lower())
+
+
+class InstallerRegressionTests(unittest.TestCase):
+    def test_main_passes_requested_version_to_gh_and_prints_disclaimer(self):
+        recorded_cmds = []
+
+        def fake_run(cmd, **kwargs):
+            recorded_cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as temp_home:
+            buf = StringIO()
+            with patch.object(sys, "argv", ["install.py", "--agent", "claude-code", "--version", "v1.0.0"]), \
+                 patch.dict(os.environ, {"HOME": temp_home}), \
+                 patch("scripts.install.check_gh"), \
+                 patch("scripts.install.list_installed", return_value=[]), \
+                 patch("scripts.install.resolve_all_candidate_destinations", return_value=[Path(temp_home) / ".claude" / "skills" / "typecraft-skills"]), \
+                 patch("scripts.install.check_destination_collision", return_value=("none", None)), \
+                 patch("subprocess.run", side_effect=fake_run), \
+                 patch("sys.stdout", buf):
+                rc = install_mod.main()
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(recorded_cmds), 1)
+        self.assertIn("typecraft-skills@v1.0.0", recorded_cmds[0])
+        self.assertIn(
+            "Installation success does not independently prove skill discovery.",
+            buf.getvalue(),
+        )
+
+    def test_shared_directory_deduplication_with_force(self):
+        install_calls = []
+
+        with tempfile.TemporaryDirectory() as temp_home:
+            shared_dir = Path(temp_home) / ".agents" / "skills" / "typecraft-skills"
+            shared_dir.mkdir(parents=True)
+            (shared_dir / "SKILL.md").write_text(
+                "---\nname: typecraft-skills\n---\n# TypeCraft Skills\n",
+                encoding="utf-8",
+            )
+            fake_inventory = [
+                {
+                    "skillName": "typecraft-skills",
+                    "sourceURL": "https://github.com/krupakar5535Kk/typecraft-skills",
+                    "path": str(shared_dir),
+                    "scope": "user",
+                    "agentHosts": ["codex", "cline"],
+                }
+            ]
+
+            def fake_run(cmd, **kwargs):
+                install_calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            buf = StringIO()
+            with patch.object(sys, "argv", ["install.py", "--agent", "codex", "--agent", "cline", "--force"]), \
+                 patch.dict(os.environ, {"HOME": temp_home}), \
+                 patch("scripts.install.check_gh"), \
+                 patch("scripts.install.list_installed", return_value=fake_inventory), \
+                 patch("scripts.install.resolve_all_candidate_destinations", return_value=[shared_dir]), \
+                 patch("scripts.install.check_destination_collision", return_value=("identical", shared_dir)), \
+                 patch("subprocess.run", side_effect=fake_run), \
+                 patch("sys.stdout", buf):
+                rc = install_mod.main()
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(install_calls), 1)
+        self.assertIn("codex", install_calls[0])
+        self.assertIn("shared directory already processed", buf.getvalue())
+
+    def test_main_requires_all_agent_or_list(self):
+        with patch.object(sys, "argv", ["install.py"]), \
+             patch("sys.stderr", StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                install_mod.main()
+            self.assertEqual(ctx.exception.code, 2)
+
+    def test_list_installed_raises_on_gh_failure(self):
+        failed = subprocess.CompletedProcess(["gh"], 1, stdout="", stderr="auth required")
+        with patch("subprocess.run", return_value=failed):
+            with self.assertRaises(RuntimeError) as ctx:
+                install_mod.list_installed("user")
+        self.assertIn("auth required", str(ctx.exception))
 
 
 if __name__ == "__main__":
